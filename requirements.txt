@@ -1,3 +1,8 @@
+# torch 2.2.x (latest available for Intel macOS + Python 3.11) has a broken
+# numpy C-extension bridge when paired with numpy >= 2.0.
+# All torch<->numpy conversions in this codebase route through Python lists
+# (tensor.tolist() / np.array(list)) to avoid the bridge entirely.
+# This makes the code work with any numpy version.
 torch>=2.0
 numpy>=1.21
 matplotlib>=3.5

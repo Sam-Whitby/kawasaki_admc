@@ -26,18 +26,28 @@ import numpy as np
 import torch
 
 
+def _t2np(t: torch.Tensor) -> np.ndarray:
+    """
+    Convert a torch tensor to a numpy array without using the torch↔numpy
+    C-extension bridge (which is broken when numpy >= 2.0 is paired with
+    torch <= 2.2).  Routes through Python lists instead.
+    """
+    return np.array(t.detach().tolist(), dtype=np.float64)
+
+
 def cmd_simulate(args):
     from lattice    import make_J
     from visualize  import animate_simulation
 
     J = make_J(args.P, symmetric=True, constrained=True, seed=args.seed)
+    J_np = _t2np(J)
     print(f"Coupling matrix J  (sum={J.sum().item():.4f}):")
-    print(J.numpy().round(3))
+    print(J_np.round(3))
 
     animate_simulation(
         L=args.L,
         P=args.P,
-        J=J.numpy(),
+        J=J_np,
         beta=args.beta,
         n_frames=args.frames,
         steps_per_frame=args.steps_per_frame or args.L ** 2,
@@ -60,9 +70,10 @@ def cmd_optimise(args):
     print(f"  constrained={not args.no_constraint}")
     print(f"{'='*60}\n")
 
-    J_init = make_J(args.P, symmetric=True, constrained=True, seed=args.seed)
+    J_init    = make_J(args.P, symmetric=True, constrained=True, seed=args.seed)
+    J_init_np = _t2np(J_init)
     print("Initial J:")
-    print(J_init.numpy().round(3))
+    print(J_init_np.round(3))
 
     J_opt, history = optimise(
         P=args.P,
@@ -78,8 +89,9 @@ def cmd_optimise(args):
         verbose=True,
     )
 
+    J_opt_np = _t2np(J_opt)
     print(f"\nOptimised J (sum={J_opt.sum().item():.4f}):")
-    print(J_opt.numpy().round(3))
+    print(J_opt_np.round(3))
     print(f"\nInitial cost:  {history[0]:+.4f}")
     print(f"Final cost:    {history[-1]:+.4f}")
     print(f"Improvement:   {history[0] - history[-1]:+.4f}")
@@ -87,8 +99,8 @@ def cmd_optimise(args):
     if not args.no_plot:
         plot_optimization_history(
             history,
-            J_init.numpy(),
-            J_opt.numpy(),
+            J_init_np,
+            J_opt_np,
             title=f"Kawasaki ADMC  L={args.L}  P={args.P}  R={args.R}  N={args.N}",
         )
 
@@ -124,7 +136,7 @@ def cmd_check_grad(args):
 
     # The grad w.r.t. J_eff = constrain_J(J_raw); use chain rule
     # d(cost)/d(J_eff) = J_raw.grad (since constrain_J is linear with Jac≈I)
-    grad_ad = J_raw.grad.clone().numpy()
+    grad_ad = _t2np(J_raw.grad.clone())
 
     # Finite-difference gradient (on J_eff directly)
     print("Computing finite-difference gradient …")

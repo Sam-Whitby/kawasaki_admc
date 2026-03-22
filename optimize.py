@@ -138,7 +138,8 @@ def optimise(
 
         if callback is not None:
             with torch.no_grad():
-                J_eff_np = (constrain_J(J_raw) if constrained else J_raw).numpy()
+                t = constrain_J(J_raw) if constrained else J_raw
+                J_eff_np = np.array(t.tolist(), dtype=np.float64)
             callback(epoch, cost.item(), J_eff_np)
 
     with torch.no_grad():
