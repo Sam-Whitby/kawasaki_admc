@@ -42,6 +42,61 @@ the scale of J is fixed.
 
 ---
 
+## How the `optimise` function works in detail
+
+### Replica initialisation
+
+At the start of **every epoch**, `R` fresh initial states are created by calling:
+
+```python
+state0 = random_soft_lattice(R, L, P, seed=epoch)
+```
+
+The seed is the epoch number (0, 1, 2, …), so the initial states change every
+epoch.  Inside `random_soft_lattice` a single `torch.Generator` is seeded once
+and then called `R` times in sequence.  Because each `torch.randperm` call
+advances the generator state, the `R` replicas within one epoch each receive
+a **different random permutation** of the particle labels — they are genuinely
+distinct configurations, not copies.
+
+Concretely, each replica is built as a hard one-hot state:
+
+1. Construct a list `[0, 0, …, 1, 1, …, P−1, P−1, …]` with exactly
+   `L²/P` copies of each particle type (exact count conservation).
+2. Apply a random permutation to produce a randomly arranged lattice.
+3. Convert to a one-hot float tensor of shape `[L, L, P]` where
+   `state[r, c, k] = 1` if site `(r, c)` holds particle type `k`, else `0`.
+
+The initial state has **no gradient tracking** (`with torch.no_grad()`).
+It is treated as fixed input noise; the gradient is computed only with respect
+to `J`.
+
+No β = 0 warm-up is performed before the productive run.  The replicas start
+directly from these fresh random one-hot states, which is equivalent to a
+completely disordered (infinite-temperature) starting condition because the
+particle arrangement carries no energetic bias.
+
+### The full epoch loop
+
+```
+for epoch in 0 … n_epochs-1:
+  1. zero gradients
+  2. compute J_eff = J_raw − mean(J_raw)   ← enforces Σ J = 0
+  3. draw R fresh random initial states    ← seed = epoch
+  4. run N soft Kawasaki steps             ← fixed bond sequence for this epoch
+  5. cost = mean final energy over R replicas
+  6. cost.backward()                       ← propagate through all N steps
+  7. clip grad norm to 5.0
+  8. Adam step on J_raw
+```
+
+The bond sequence (which site-pair to try at each of the N steps) is
+pre-sampled once per epoch **before** the optimisation loop starts.  This
+keeps the bonds fixed during the backward pass: they are not differentiated
+because they do not depend on J.
+
+---
+
 ## How automatic differentiation is implemented
 
 ### The challenge: discrete Monte Carlo
@@ -63,27 +118,147 @@ MC step.
 
 ### The soft-state approach (this work)
 
-To propagate gradients through every MC step we use a **soft (differentiable)
-state representation**:
+#### Origin of the idea
+
+The soft-state representation was designed specifically for this codebase.  It
+was not taken from the ADMC paper or repository (which uses a fundamentally
+different method — see below), nor from any single existing paper.  It is an
+application of ideas that appear independently in several areas of the
+literature and are combined here:
+
+- **Mean-field theory** (statistical mechanics): replacing a discrete spin or
+  particle label at each site with a continuous local magnetisation or density
+  is the standard mean-field step.  A one-hot vector is the sharpest possible
+  member of the simplex `{ x ∈ ℝᴾ : xₖ ≥ 0, Σₖ xₖ = 1 }`.  Replacing it
+  with a soft probability vector relaxes the lattice to mean-field form.
+
+- **Straight-through and relaxation estimators** (machine learning): when a
+  discrete stochastic operation blocks gradient flow, a common remedy is to
+  replace the hard binary decision with a soft continuous proxy in the
+  computation graph.  The earliest systematic treatment is the straight-through
+  estimator (Bengio et al., 2013, arXiv:1308.3432).  Gumbel-Softmax (Jang et
+  al., 2017; Maddison et al., 2017) applies the same principle to categorical
+  variables by replacing samples from a categorical distribution with samples
+  from a continuous temperature-parametrised distribution.
+
+- **Expected-value dynamics**: the specific update rule used here — replacing
+  the hard accept/reject branch with its *expected value* — can be derived
+  without invoking any ML literature at all.  In a single hard Kawasaki step,
+  the new value of site **a** is a Bernoulli mixture:
+
+  ```
+  x_a_new =  x_b  with probability  p_acc
+           =  x_a  with probability  1 − p_acc
+  ```
+
+  Taking the expectation gives exactly the soft update:
+
+  ```
+  E[x_a_new] = p_acc · x_b + (1 − p_acc) · x_a
+  ```
+
+  Running the dynamics on expected values rather than samples is the defining
+  step of **mean-field kinetics**, well known in the physics literature.
+
+The ADMC reference code does **not** use any of these ideas.  It never forms a
+soft lattice state.  Instead it applies `tf.stop_gradient` to make the
+partition function cancel in an importance-sampling ratio, giving an unbiased
+gradient of the *equilibrium* expectation without touching individual MC steps
+(see the "Comparison with ADMC" section below).
+
+#### How the soft representation works, step by step
+
+**State tensor.**  Each site on the lattice is represented by a length-P
+probability vector.  The full lattice for one replica is a tensor of shape
+`[L, L, P]`.  R replicas are stacked into `[R, L, L, P]`.  At initialisation
+every site is a hard one-hot vector (one entry = 1, rest = 0), so the soft
+state is identical to a hard state at the start.
+
+```
+Hard site (r, c) with particle type 2 out of P=4:
+  integer representation:  state[r, c] = 2
+  one-hot representation:  state[r, c] = [0, 0, 1, 0]
+```
+
+**Energy.**  The hard energy `E = Σ_{adj} J[s_i, s_j]` has a natural bilinear
+form that extends to soft states without any approximation:
+
+```
+E = Σ_{adjacent (i,j)} xᵢᵀ J xⱼ
+```
+
+For one-hot inputs this recovers the hard energy exactly
+(verified by `TestEnergySoft.test_soft_energy_matches_hard_for_one_hot`).
+For non-one-hot soft states it gives the *expected* energy under the
+site-independent product distribution.  This expression is fully
+differentiable in J via standard matrix operations.
+
+**ΔE for a proposed swap.**  When proposing to swap adjacent sites **a** and
+**b**, the energy change depends only on the neighbourhood:
+
+```
+ΔE = (x_b − x_a) · J · Σ_{n ∈ N(a)\{b}} xₙ
+   − (x_b − x_a) · J · Σ_{n ∈ N(b)\{a}} xₙ
+```
+
+The a–b bond itself cancels (contributes zero for symmetric J and is excluded
+from both sums).  This ΔE is differentiable in J and in the state tensors.
+
+**Acceptance probability.**  The soft acceptance probability is computed as:
+
+```python
+log_p = torch.clamp(-beta * delta_e, max=0.0)   # [R]
+p_acc = torch.exp(log_p)                          # [R], values in (0, 1]
+```
+
+This is exactly `min(1, exp(−β ΔE))` but written in a form that keeps
+gradients numerically stable.  `p_acc` depends on J through `delta_e`, so
+PyTorch can differentiate through it.
+
+**Soft swap.**  The new values at sites **a** and **b** are the expected-value
+update:
+
+```python
+new_x_a = p_acc · x_b + (1 − p_acc) · x_a   # [R, P]
+new_x_b = p_acc · x_a + (1 − p_acc) · x_b   # [R, P]
+```
+
+`p_acc` is broadcast as `[R, 1]` to act element-wise on the `[R, P]` site
+vectors.  All other sites are unchanged.  The update is assembled without
+in-place operations so PyTorch can backpropagate through it:
+
+```python
+new_state = (
+    state   * (1 − mask_a − mask_b)
+  + mask_a  * new_x_a.expand(R, L, L, P)
+  + mask_b  * new_x_b.expand(R, L, L, P)
+)
+```
+
+**Properties preserved.**
+- Each site still sums to 1 (convex combination of two probability vectors).
+- The total expected count of each particle type `Σ_{r,c} x[r,c,k]` is
+  conserved exactly (verified by the particle-count conservation test).
+- The state remains element-wise non-negative throughout.
+
+**Gradient flow.**  After N such steps, the cost is:
+
+```python
+cost = energy_soft(state_final, J_eff).mean()  # scalar
+cost.backward()
+```
+
+PyTorch's autograd engine traces the computation graph backwards through all
+N steps, accumulating `∂(cost)/∂J` via the chain rule.  Gradient clipping
+is applied to prevent explosion for long trajectories.
 
 | | Hard MC (integer) | Soft MC (differentiable) |
 |---|---|---|
 | State shape | `[L, L]` int64 | `[R, L, L, P]` float32 |
 | Site value | particle type 0…P-1 | probability vector over P types |
-| Kawasaki swap | hard integer exchange | soft convex blend |
-
-The soft update rule for swapping sites **a** and **b**:
-
-```
-x_a_new = p_acc · x_b + (1 − p_acc) · x_a
-x_b_new = p_acc · x_a + (1 − p_acc) · x_b
-```
-
-where `p_acc = min(1, exp(−β ΔE))` and ΔE is computed differentiably from J.
-
-Because `p_acc` depends on J through ΔE, the entire N-step trajectory is a
-differentiable function of J, enabling standard reverse-mode autodiff
-(`cost.backward()`) to compute `∂(mean final energy) / ∂J`.
+| Kawasaki swap | hard integer exchange | convex blend weighted by p_acc |
+| ΔE depends on J? | yes (but no graph) | yes (tracked by autograd) |
+| Differentiable? | no | yes |
 
 ### Constraint enforcement
 
